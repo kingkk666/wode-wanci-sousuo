@@ -1,4 +1,4 @@
-# 我的万磁搜索（wanci-search）
+# 我的万磁搜索（wode-wanci-sousuo）
 
 macOS 上的磁力搜索小工具。
 
@@ -29,7 +29,7 @@ macOS 上的磁力搜索小工具。
 
 ## 直接下载（不想自己编译的话）
 
-去 [Releases 页面](https://github.com/kingkk666/wanci-search/releases) 下载 `wanci-search-1.0.0.dmg`，双击打开，把 app 拖进「应用程序」。
+去 [Releases 页面](https://github.com/kingkk666/wode-wanci-sousuo/releases) 下载 `wode-wanci-sousuo-1.0.0.dmg`，双击打开，把 app 拖进「应用程序」。
 
 **第一次打开要右键点图标 → 打开**（没有 Apple 开发者签名，直接双击会被系统拦）。
 或者执行：
@@ -62,7 +62,7 @@ xattr -dr com.apple.quarantine /Applications/我的万磁搜索.app
 ### 项目结构
 
 ```
-wanci-search/
+wode-wanci-sousuo/
 ├── src/
 │   ├── main.swift            # 程序入口、菜单栏
 │   ├── Models.swift          # 数据模型、配置持久化、开关设置
@@ -84,8 +84,8 @@ wanci-search/
 ## 怎么编译
 
 ```bash
-git clone https://github.com/kingkk666/wanci-search.git
-cd wanci-search
+git clone https://github.com/kingkk666/wode-wanci-sousuo.git
+cd wode-wanci-sousuo
 chmod +x build.sh
 ./build.sh
 ```
@@ -114,7 +114,7 @@ gh auth login
 git init
 git add .
 git commit -m "first commit"
-gh repo create wanci-search --public --source=. --push
+gh repo create wode-wanci-sousuo --public --source=. --push
 ```
 
 以后改完代码，再提交推送：
