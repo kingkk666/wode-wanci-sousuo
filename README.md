@@ -27,6 +27,19 @@ macOS 上的磁力搜索小工具。
 
 ---
 
+## 直接下载（不想自己编译的话）
+
+去 [Releases 页面](https://github.com/kingkk666/wanci-search/releases) 下载 `wanci-search-1.0.0.dmg`，双击打开，把 app 拖进「应用程序」。
+
+**第一次打开要右键点图标 → 打开**（没有 Apple 开发者签名，直接双击会被系统拦）。
+或者执行：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/我的万磁搜索.app
+```
+
+---
+
 ## 用什么做的
 
 ### 工具
