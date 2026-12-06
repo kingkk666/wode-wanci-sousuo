@@ -1,0 +1,709 @@
+import AppKit
+
+/// 网络层：多源并发搜索 + 健康检查
+final class SearchService {
+
+    static let shared = SearchService()
+
+    private var cachedSession: URLSession?
+    private let queue = DispatchQueue(label: "wanci.search", qos: .userInitiated,
+                                      attributes: .concurrent)
+
+    private init() {}
+
+    /// 懒建 URLSession（代理设置变更后 rebuildSession() 重建）
+    private var session: URLSession {
+        if let s = cachedSession { return s }
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 6
+        cfg.timeoutIntervalForResource = 10
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 4
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.connectionProxyDictionary = AppSettings.shared.proxyDictionary
+        let s = URLSession(configuration: cfg)
+        cachedSession = s
+        return s
+    }
+
+    /// 代理设置变更后调用，下次请求生效
+    func rebuildSession() {
+        cachedSession?.invalidateAndCancel()
+        cachedSession = nil
+    }
+
+    // MARK: - 请求头
+    private func makeRequest(_ url: URL) -> URLRequest {
+        var r = URLRequest(url: url)
+        r.httpMethod = "GET"
+        r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                   forHTTPHeaderField: "User-Agent")
+        r.setValue("application/json, text/html;q=0.9, */*;q=0.8", forHTTPHeaderField: "Accept")
+        r.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        r.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
+        r.setValue("https://apibay.org", forHTTPHeaderField: "Referer")
+        return r
+    }
+
+    // MARK: - 搜索结果汇总
+    struct SearchOutcome {
+        var torrents: [Torrent] = []
+        var failures: [String] = []     // "源名: 原因"
+        var okSources: [String] = []
+    }
+
+    /// 并发搜索所有启用的源；每个源一有结果立刻回调 onPartial（渐进显示）
+    func search(query: String,
+                category: String,
+                page: Int = 1,
+                sources: [SearchSource],
+                onPartial: (([Torrent]) -> Void)? = nil,
+                completion: @escaping (SearchOutcome) -> Void) {
+
+        let usable = sources.filter { $0.enabled }
+        guard !usable.isEmpty else {
+            DispatchQueue.main.async {
+                completion(SearchOutcome(torrents: [], failures: ["没有启用的 API 源"], okSources: []))
+            }
+            return
+        }
+        // 注意：不按 healthy 过滤。健康检查只能代表探针那一刻，
+        // 一次超时就把中文源永久跳过会导致「第一次能搜、之后搜不到」
+        let flow = usable
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var outcome = SearchOutcome()
+
+        for src in flow {
+            guard let url = src.requestURL(query: query, category: category, page: page) else {
+                lock.lock(); outcome.failures.append("\(src.name): URL 模板无效"); lock.unlock()
+                continue
+            }
+            group.enter()
+            let task = session.dataTask(with: makeRequest(url)) { data, resp, err in
+                defer { group.leave() }
+                var result: [Torrent] = []
+                if let err = err {
+                    lock.lock()
+                    outcome.failures.append("\(src.name): \(err.localizedDescription)")
+                    lock.unlock()
+                    return
+                }
+                guard let http = resp as? HTTPURLResponse else {
+                    lock.lock(); outcome.failures.append("\(src.name): 无响应"); lock.unlock()
+                    return
+                }
+                guard http.statusCode == 200, let data = data else {
+                    lock.lock()
+                    outcome.failures.append("\(src.name): HTTP \(http.statusCode)")
+                    lock.unlock()
+                    return
+                }
+                switch src.kind {
+                case .apibayJSON:
+                    var list = Self.parseAPIBay(data, sourceName: src.name)
+                    // apibay 不支持中文：查询含中文时它会返回 top100 兜底列表，
+                    // 必须过滤掉不相干的结果，避免「搜三体得到 100 条英文片」
+                    if Self.isChineseTitle(query) {
+                        let q = query.lowercased()
+                        list = list.filter {
+                            Self.isChineseTitle($0.name) || $0.name.lowercased().contains(q)
+                        }
+                    }
+                    result = list
+                case .htmlSearch:
+                    result = Self.parseHTMLSearch(data, sourceName: src.name)
+                }
+                let list = result
+                Self.debugLog("源[\(src.name)] HTTP \(http.statusCode) body=\(data.count)B 解析=\(list.count)条")
+                lock.lock()
+                if list.isEmpty {
+                    outcome.failures.append("\(src.name): 无结果或格式不符")
+                    lock.unlock()
+                } else {
+                    outcome.okSources.append(src.name)
+                    outcome.torrents.append(contentsOf: list)
+                    lock.unlock()
+                    // 渐进显示：这个源先回来就先刷表格
+                    if let onPartial = onPartial {
+                        let snapshot = Self.dedupe(outcome.torrents)
+                        DispatchQueue.main.async { onPartial(snapshot) }
+                    }
+                }
+            }
+            task.resume()
+        }
+
+        group.notify(queue: .main) {
+            var out = outcome
+            out.torrents = Self.dedupe(outcome.torrents)
+            completion(out)
+        }
+    }
+
+    /// 去重：磁力按 infoHash，网页按详情页 URL；中文标题优先，磁力优先于网页，再做种数降序
+    static func dedupe(_ list: [Torrent]) -> [Torrent] {
+        var best: [String: Torrent] = [:]
+        for t in list {
+            let key: String
+            if t.infoHash.isEmpty {
+                guard !t.webURL.isEmpty else { continue }
+                key = "web:" + t.webURL.lowercased()
+            } else {
+                let h = t.infoHash.lowercased()
+                guard h.count >= 32, h != String(repeating: "0", count: h.count) else { continue }
+                key = h
+            }
+            if let old = best[key], old.seeders >= t.seeders { continue }
+            best[key] = t
+        }
+        var result = Array(best.values)
+        result.sort { a, b in
+            // 1) 磁力结果优先于网页结果
+            if a.isWebResult != b.isWebResult { return !a.isWebResult }
+            // 2) 中文标题优先
+            let ca = isChineseTitle(a.name), cb = isChineseTitle(b.name)
+            if ca != cb { return ca }
+            // 3) 做种数、体积
+            return (a.seeders, a.sizeBytes) > (b.seeders, b.sizeBytes)
+        }
+        return result
+    }
+
+    static func debugLog(_ s: String) {
+        guard ProcessInfo.processInfo.environment["WANCI_DEBUG"] == "1" else { return }
+        FileHandle.standardError.write(Data((s + "\n").utf8))
+    }
+
+    /// 标题里是否含中日韩字符
+    static func isChineseTitle(_ s: String) -> Bool {
+        for u in s.unicodeScalars {
+            let v = u.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+                || (0x3040...0x30FF).contains(v) || (0xF900...0xFAFF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - 通用 HTML 结果页解析（用于中文站）
+    static func parseHTMLSearch(_ data: Data, sourceName: String) -> [Torrent] {
+        guard let html = decodeHTML(data) else { return [] }
+        let ns = html as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var out: [Torrent] = []
+        var seen = Set<String>()
+
+        let anchorPattern = #"<a\s[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]{0,400}?)</a>"#
+        struct Hit { let hash: String; let range: NSRange; let title: String }
+        var hits: [Hit] = []
+
+        if let re = try? NSRegularExpression(pattern: anchorPattern, options: [.caseInsensitive]) {
+            for m in re.matches(in: html, options: [], range: full) {
+                let href = ns.substring(with: m.range(at: 1))
+                guard let hash = extractHash(href) else { continue }
+                if seen.contains(hash.lowercased()) { continue }
+                let title = stripTags(ns.substring(with: m.range(at: 2)))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if title.count < 3 { continue }
+                seen.insert(hash.lowercased())
+                hits.append(Hit(hash: hash, range: m.range, title: title))
+            }
+        }
+        hits.sort { $0.range.location < $1.range.location }
+
+        // 每条目的上下文严格限定在「上一个 / 下一个命中」之间，避免大小/种子数串行
+        for (i, h) in hits.enumerated() {
+            let lower = h.range.upperBound
+            let upper = i + 1 < hits.count ? hits[i + 1].range.location
+                                           : min(ns.length, h.range.upperBound + 500)
+            guard upper > lower else { continue }
+            let ctx = ns.substring(with: NSRange(location: lower, length: upper - lower))
+            let (size, seeds) = extractSizeSeeds(ctx)
+            out.append(Torrent(name: decodeEntities(h.title),
+                               infoHash: h.hash.uppercased(),
+                               sizeBytes: size, seeders: seeds, leechers: 0,
+                               category: "其他", added: nil, sourceName: sourceName))
+        }
+
+        // 兜底：页面上裸散的 magnet 串（有些站用 JS 数据块）
+        if let re = try? NSRegularExpression(pattern: #"magnet:\?xt=urn:btih:([a-zA-Z0-9]{32,40})[^"'\s<]*"#,
+                                             options: [.caseInsensitive]) {
+            for m in re.matches(in: html, options: [], range: full) {
+                let hash = ns.substring(with: m.range(at: 1))
+                let key = hash.lowercased()
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                out.append(Torrent(name: "magnet-\(hash.prefix(8))", infoHash: hash.uppercased(),
+                                   sizeBytes: 0, seeders: 0, leechers: 0,
+                                   category: "其他", added: nil, sourceName: sourceName))
+            }
+        }
+        return out
+    }
+
+    private static func decodeHTML(_ data: Data) -> String? {
+        for enc in [String.Encoding.utf8, .init(rawValue: 0x80000632) /* gb18030 */, .isoLatin1] {
+            if let s = String(data: data, encoding: enc) { return s }
+        }
+        return nil
+    }
+
+    private static func extractHash(_ s: String) -> String? {
+        // urn:btih:xxx（base32 32 位 / hex 40 位）
+        if let g = firstMatch(#"urn:btih:([a-zA-Z0-9]{32,40})"#, in: s), let v = g.first {
+            return v
+        }
+        // 纯 40 位十六进制（避免把普通 32 位字母数字误判成哈希）
+        if let g = firstMatch(#"([a-fA-F0-9]{40})"#, in: s), let v = g.first {
+            return v
+        }
+        return nil
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> [String]? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+        var groups: [String] = []
+        for i in 1..<m.numberOfRanges {
+            if m.range(at: i).location != NSNotFound { groups.append(ns.substring(with: m.range(at: i))) }
+            else { groups.append("") }
+        }
+        return groups
+    }
+
+    private static func extractSizeSeeds(_ ctx: String) -> (Int64, Int) {
+        var size: Int64 = 0
+        if let g = firstMatch(#"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB)"#, in: ctx), g.count >= 2 {
+            let n = Double(g[0]) ?? 0
+            let mult: Double
+            switch g[1].uppercased() {
+            case "TB": mult = 1024 * 1024 * 1024 * 1024
+            case "GB": mult = 1024 * 1024 * 1024
+            case "MB": mult = 1024 * 1024
+            default:   mult = 1024
+            }
+            size = Int64(n * mult)
+        }
+        var seeds = 0
+        if let g = firstMatch(#"(?:做种|种子|seeders?|seeds)[^\d]{0,12}(\d{1,7})"#, in: ctx), let v = g.first {
+            seeds = Int(v) ?? 0
+        }
+        return (size, seeds)
+    }
+
+    /// 标题是否与搜索关键词相关（中文按 2 字子串匹配）
+    static func matchesQuery(_ title: String, _ query: String) -> Bool {
+        let t = title.lowercased()
+        let q = query.lowercased().trimmingCharacters(in: .whitespaces)
+        if q.isEmpty { return true }
+        if t.contains(q) { return true }
+        let chars = Array(q)
+        if chars.count >= 2 {
+            for i in 0..<(chars.count - 1) {
+                let sub = String(chars[i...i + 1])
+                if t.contains(sub) { return true }
+            }
+        } else if let only = chars.first {
+            return t.contains(String(only))
+        }
+        return false
+    }
+
+    /// thunder://base64 → 文件名
+    static func thunderFileName(_ link: String) -> String {
+        guard let idx = link.range(of: "thunder://") else { return "" }
+        let b64 = String(link[idx.upperBound...])
+        guard let d = Data(base64Encoded: b64),
+              let s = String(data: d, encoding: .utf8) else { return "" }
+        return fileNameFromURL(s)
+    }
+
+    static func fileNameFromURL(_ s: String) -> String {
+        let noQuery = s.components(separatedBy: "?").first ?? s
+        let last = noQuery.components(separatedBy: "/").last ?? noQuery
+        return last.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) != nil
+            ? (last.removingPercentEncoding ?? last) : last
+    }
+
+    private static func stripTags(_ s: String) -> String {
+        var t = s
+        // 块级标签 → 空格
+        let blockPattern = #"</?(div|p|br|h[1-6]|li|tr|td|th|table|ul|ol|section|article)\b[^>]*>"#
+        if let re = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]) {
+            t = re.stringByReplacingMatches(in: t, options: [],
+                                            range: NSRange(location: 0, length: (t as NSString).length),
+                                            withTemplate: " ")
+        }
+        // 剩余的标签直接删除，不插入空格（避免中文分词高亮被切碎）
+        if let re = try? NSRegularExpression(pattern: #"<[^>]+>"#) {
+            t = re.stringByReplacingMatches(in: t, options: [],
+                                            range: NSRange(location: 0, length: (t as NSString).length),
+                                            withTemplate: "")
+        }
+        // 将多个空格合并
+        if let re = try? NSRegularExpression(pattern: #"[ \t]{2,}"#) {
+            t = re.stringByReplacingMatches(in: t, options: [],
+                                            range: NSRange(location: 0, length: (t as NSString).length),
+                                            withTemplate: " ")
+        }
+        return t
+    }
+
+    private static func decodeEntities(_ s: String) -> String {
+        s.replacingOccurrences(of: "&amp;", with: "&")
+         .replacingOccurrences(of: "&lt;", with: "<")
+         .replacingOccurrences(of: "&gt;", with: ">")
+         .replacingOccurrences(of: "&quot;", with: "\"")
+         .replacingOccurrences(of: "&#39;", with: "'")
+         .replacingOccurrences(of: "&nbsp;", with: " ")
+         .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - 并发搜索中文站（磁力 + 影视 + 音乐 + 其他）
+    func searchSites(query: String,
+                     page: Int = 1,
+                     sites: [ChineseSite],
+                     onPartial: (([Torrent]) -> Void)? = nil,
+                     completion: @escaping (SearchOutcome) -> Void) {
+
+        guard !sites.isEmpty else {
+            DispatchQueue.main.async { completion(SearchOutcome(torrents: [], failures: [], okSources: [])) }
+            return
+        }
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var outcome = SearchOutcome()
+
+        let q = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? query
+
+        for site in sites {
+            var urlStr = site.template
+                .replacingOccurrences(of: "{query}", with: q)
+                .replacingOccurrences(of: "{page}", with: "\(page)")
+            if !urlStr.lowercased().hasPrefix("http") { continue }
+            // 模板里没有 {query} 的（如「发布页」）直接跳过
+            guard site.template.contains("{query}") else { continue }
+            guard let url = URL(string: urlStr) else { continue }
+            if urlStr.contains("{") { continue }        // 未替换干净的占位符
+
+            group.enter()
+            var req = makeRequest(url)
+            req.timeoutInterval = 8
+            session.dataTask(with: req) { data, resp, err in
+                defer { group.leave() }
+                guard err == nil, let http = resp as? HTTPURLResponse,
+                      http.statusCode == 200, let d = data, !d.isEmpty else {
+                    lock.lock(); outcome.failures.append(site.name); lock.unlock()
+                    return
+                }
+                let list = Self.parseWebEntries(d, base: url, sourceName: site.name, catGroup: site.cat, query: query)
+                if !list.isEmpty {
+                    Self.debugLog("站点[\(site.name)] \(d.count)B → \(list.count) 条，样本: \(list.prefix(2).map { $0.webURL.prefix(60) }.joined(separator: " | "))")
+                }
+                lock.lock()
+                if list.isEmpty {
+                    outcome.failures.append(site.name)
+                    lock.unlock()
+                } else {
+                    outcome.okSources.append(site.name)
+                    outcome.torrents.append(contentsOf: list)
+                    lock.unlock()
+                    if let onPartial = onPartial {
+                        let snap = Self.dedupe(outcome.torrents)
+                        DispatchQueue.main.async { onPartial(snap) }
+                    }
+                }
+            }.resume()
+            _ = urlStr
+        }
+
+        group.notify(queue: .main) {
+            var out = outcome
+            out.torrents = Self.dedupe(outcome.torrents)
+            completion(out)
+        }
+    }
+
+    // MARK: - 解析网页结果页（影视/音乐站）
+    /// 页面里有磁力就用磁力解析，否则提取「标题 + 详情页链接」作为网页结果
+    static func parseWebEntries(_ data: Data, base: URL?,
+                                sourceName: String, catGroup: String, query: String) -> [Torrent] {
+        guard let html = decodeHTML(data) else { return [] }
+
+        let ns = html as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var out: [Torrent] = []
+
+        // 1) 先试磁力解析
+        let magnets = parseHTMLSearch(data, sourceName: sourceName)
+        if !magnets.isEmpty {
+            return magnets.map { t in
+                var x = t
+                x.catGroup = catGroup
+                return x
+            }
+        }
+
+        // 2) 提取直链（ed2k / thunder / ftp）—— 这些可以直接下载
+        let dlPattern = #"(ed2k://[^\s"'<>]+|thunder://[^\s"'<>]+|ftp://[^\s"'<>]+\.(?:mkv|mp4|avi|rmvb|iso|m2ts|ts|wmv|flv))"#
+        if let re = try? NSRegularExpression(pattern: dlPattern, options: [.caseInsensitive]) {
+            var seenLinks = Set<String>()
+            for m in re.matches(in: html, options: [], range: full) {
+                let link = ns.substring(with: m.range(at: 1))
+                if seenLinks.contains(link) { continue }
+                seenLinks.insert(link)
+
+                var title = ""
+                var size: Int64 = 0
+                if link.lowercased().hasPrefix("ed2k://") {
+                    // ed2k://|file|文件名|大小|hash|/
+                    let parts = link.components(separatedBy: "|")
+                    if parts.count >= 4 {
+                        title = parts[2]
+                        size = Int64(parts[3]) ?? 0
+                    }
+                } else if link.lowercased().hasPrefix("thunder://") {
+                    title = Self.thunderFileName(link)
+                } else {
+                    title = Self.fileNameFromURL(link)
+                }
+                if title.count < 3 {
+                    // 从周边文本取标题
+                    let ctxStart = max(0, m.range.location - 300)
+                    let ctxLen = min(ns.length - ctxStart, 500)
+                    let ctx = ns.substring(with: NSRange(location: ctxStart, length: ctxLen))
+                    if let tm = Self.firstMatch(#">([^<]{3,80})<"#, in: ctx), let t0 = tm.first {
+                        title = t0
+                    }
+                }
+                title = decodeEntities(stripTags(title)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if title.isEmpty { title = "下载链接" }
+
+                out.append(Torrent(name: title, infoHash: "", sizeBytes: size, seeders: 0, leechers: 0,
+                                   category: catGroup, added: nil, sourceName: sourceName,
+                                   webURL: link, catGroup: catGroup))
+                if out.count >= 60 { break }
+            }
+            if !out.isEmpty { return out }
+        }
+
+        // 3) 提取网页结果条目（标题 + 详情页）
+        let host = base?.host ?? ""
+        let scheme = base?.scheme ?? "https"
+
+        // 导航/功能词黑名单（不是资源条目）
+        let blacklist: Set<String> = [
+            "首页", "登录", "注册", "搜索", "更多", "下一页", "上一页", "尾页", "排行",
+            "全部", "关于", "联系", "帮助", "客户端", "下载APP", "下载app", "APP下载",
+            "会员", "评论", "收藏", "分享", "刷新", "提交", "返回", "顶部", "底部",
+            "电影", "电视剧", "综艺", "动漫", "音乐", "全部影片", "最新", "热门",
+            "立即观看", "播放", "详情", "查看", "更多>>", "English", "首页 ", "网站地图"
+        ]
+
+        var cleanOut: [Torrent] = []
+        var seenTitles = Set<String>()
+        var seenURLs = Set<String>()
+        var seenHash = Set<String>()
+
+        let anchorPattern = #"<a\s[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]{0,200}?)</a>"#
+        guard let re = try? NSRegularExpression(pattern: anchorPattern, options: [.caseInsensitive]) else { return [] }
+
+        for m in re.matches(in: html, options: [], range: full) {
+            var href = ns.substring(with: m.range(at: 1))
+            let rawTitle = ns.substring(with: m.range(at: 2))
+            var title = stripTags(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            title = decodeEntities(title)
+            if title.count < 3 || title.count > 120 { continue }
+            if blacklist.contains(title) { continue }
+            if title.hasPrefix("http") { continue }
+            // 标题至少要有汉字或较长英文，过滤纯符号
+            let hasCJK = isChineseTitle(title)
+            let letterCount = title.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
+            if !hasCJK && letterCount < 3 { continue }
+            // ★ 标题必须与关键词相关（否则会把导航链接当成结果）
+            if !matchesQuery(title, query) { continue }
+            // 过滤导航类 href
+            if href.hasPrefix("#") || href.hasPrefix("javascript:") || href.hasPrefix("mailto:") { continue }
+            if href == "/" || href.isEmpty { continue }
+            let lowerHref = href.lowercased()
+            // 只要详情页类链接
+            let detailLike = lowerHref.contains("/detail")
+                || lowerHref.contains("/voddetail")
+                || lowerHref.contains("/vod/")
+                || lowerHref.contains("/movie/")
+                || lowerHref.contains("/post/")
+                || lowerHref.contains("/thread-")
+                || lowerHref.contains("/content/")
+                || lowerHref.contains("/show/")
+                || lowerHref.contains("/info")
+                || lowerHref.hasSuffix(".html")
+                || lowerHref.hasSuffix(".htm")
+            if !detailLike { continue }
+            // 去掉分页/列表页
+            if lowerHref.contains("page=") || lowerHref.contains("/page/") { continue }
+
+            // 拼绝对地址
+            var absURL = href
+            if !href.lowercased().hasPrefix("http") {
+                if href.hasPrefix("//") { absURL = scheme + ":" + href }
+                else if href.hasPrefix("/") { absURL = "\(scheme)://\(host)\(href)" }
+                else { absURL = "\(scheme)://\(host)/\(href)" }
+            }
+            let urlKey = absURL.lowercased()
+            if seenURLs.contains(urlKey) { continue }
+            let titleKey = title.lowercased()
+            if seenTitles.contains(titleKey) { continue }
+            // 同一页面上的 hash 去重
+            if let h = extractHash(href) {
+                if seenHash.contains(h.lowercased()) { continue }
+                seenHash.insert(h.lowercased())
+            }
+            seenURLs.insert(urlKey)
+            seenTitles.insert(titleKey)
+
+            cleanOut.append(Torrent(name: title, infoHash: "", sizeBytes: 0, seeders: 0, leechers: 0,
+                               category: catGroup, added: nil, sourceName: sourceName,
+                               webURL: absURL, catGroup: catGroup))
+            if cleanOut.count >= 60 { break }
+        }
+        return cleanOut
+    }
+
+    private struct ApiBayItem: Decodable {
+        let id: String?
+        let name: String?
+        let info_hash: String?
+        let leechers: String?
+        let seeders: String?
+        let num_files: String?
+        let size: String?
+        let added: String?
+        let category: String?
+    }
+
+    static func parseAPIBay(_ data: Data, sourceName: String) -> [Torrent] {
+        guard let items = try? JSONDecoder().decode([ApiBayItem].self, from: data) else { return [] }
+        var out: [Torrent] = []
+        out.reserveCapacity(items.count)
+        for it in items {
+            guard let name = it.name, let hash = it.info_hash else { continue }
+            // 空结果哨兵
+            if name == "No results returned" { continue }
+            if hash.count != 40 { continue }
+            if hash == String(repeating: "0", count: 40) { continue }
+            let ts = TimeInterval(Double(it.added ?? "0") ?? 0)
+            out.append(Torrent(
+                name: name,
+                infoHash: hash,
+                sizeBytes: Int64(Double(it.size ?? "0") ?? 0),
+                seeders: Int(it.seeders ?? "0") ?? 0,
+                leechers: Int(it.leechers ?? "0") ?? 0,
+                category: Self.categoryName(from: it.category ?? "0"),
+                added: ts > 0 ? Date(timeIntervalSince1970: ts) : nil,
+                sourceName: sourceName
+            ))
+        }
+        return out
+    }
+
+    /// apibay 的分类数字 → 中文
+    static func categoryName(from code: String) -> String {
+        let n = Int(code) ?? 0
+        switch n {
+        case 100..<200: return "音频"
+        case 200..<300: return "视频"
+        case 300..<400: return "应用"
+        case 400..<500: return "游戏"
+        case 500..<600: return "成人"
+        case 600..<700: return "其他"
+        default: return "其他"
+        }
+    }
+
+    // MARK: - 抓详情页提取下载链接
+    /// 从详情页里找 magnet / ed2k / thunder / .torrent 链接
+    func fetchDownloadLinks(from urlStr: String, completion: @escaping ([String]) -> Void) {
+        guard let url = URL(string: urlStr) else { completion([]); return }
+        var req = makeRequest(url)
+        req.timeoutInterval = 10
+        session.dataTask(with: req) { data, _, err in
+            guard err == nil, let d = data, let html = Self.decodeHTML(d) else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            var links: [String] = []
+            var seen = Set<String>()
+            let patterns = [
+                #"magnet:\?xt=urn:btih:[^"'\s<>&]+"#,
+                #"ed2k://[^\s"'<>]+"#,
+                #"thunder://[^\s"'<>]+"#,
+                #"https?://[^\s"'<>]+\.torrent"#
+            ]
+            let ns = html as NSString
+            for p in patterns {
+                guard let re = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) else { continue }
+                for m in re.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length)) {
+                    let link = Self.decodeEntities(ns.substring(with: m.range))
+                    if seen.contains(link) { continue }
+                    seen.insert(link)
+                    links.append(link)
+                }
+            }
+            DispatchQueue.main.async { completion(links) }
+        }.resume()
+    }
+
+    // MARK: - 健康检查
+    /// 并发探测每个源是否可达，回调在主线程
+    func checkHealth(sources: [SearchSource],
+                     completion: @escaping ([UUID: Bool]) -> Void) {
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var status: [UUID: Bool] = [:]
+
+        for src in sources {
+            // HTML 站点用首页探测（关键词搜索可能合法地返回空结果）
+            let probeURL: URL? = (src.kind == .htmlSearch)
+                ? src.baseURL
+                : src.requestURL(query: "ubuntu", category: "0")
+            guard let url = probeURL else {
+                lock.lock(); status[src.id] = false; lock.unlock()
+                continue
+            }
+            group.enter()
+            var req = makeRequest(url)
+            req.timeoutInterval = 8
+            let task = session.dataTask(with: req) { data, resp, err in
+                defer { group.leave() }
+                var ok = false
+                if err == nil, let http = resp as? HTTPURLResponse,
+                   (200..<400).contains(http.statusCode), let d = data, !d.isEmpty {
+                    switch src.kind {
+                    case .apibayJSON:
+                        ok = !Self.parseAPIBay(d, sourceName: src.name).isEmpty
+                    case .htmlSearch:
+                        ok = true   // 页面能打开就算可用
+                    }
+                }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                Self.debugLog("健康检查[\(src.name)] code=\(code) ok=\(ok) err=\(err?.localizedDescription ?? "无") size=\(data?.count ?? 0)")
+                lock.lock(); status[src.id] = ok; lock.unlock()
+            }
+            task.resume()
+        }
+
+        group.notify(queue: .main) { completion(status) }
+    }
+
+    // MARK: - 打开外部链接（网页型源）
+    func openInBrowser(url: URL) {
+        DispatchQueue.main.async {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}

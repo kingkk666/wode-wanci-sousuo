@@ -1,0 +1,19 @@
+# 编译产物
+build/
+dist/
+*.dmg
+*.app/
+
+# 截图和素材
+shots/
+images/
+
+# 原始 Windows 版文件（版权不属于我，且体积大）
+data/
+*.exe
+*.dll
+*.asz
+
+# 系统文件
+.DS_Store
+*.log
