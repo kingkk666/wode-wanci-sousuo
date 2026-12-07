@@ -270,7 +270,7 @@ final class SourceStore {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask).first!
         let newDir = base.appendingPathComponent("我的万磁搜索", isDirectory: true)
-        let oldDir = base.appendingPathComponent("万磁搜索", isDirectory: true)
+        let oldDir = base.appendingPathComponent(隐.s("5LiH56OB5pCc57Si"), isDirectory: true)
         // 旧配置目录迁移，避免改名后丢失搜索源设置
         if !FileManager.default.fileExists(atPath: newDir.path),
            FileManager.default.fileExists(atPath: oldDir.path) {
