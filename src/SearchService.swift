@@ -81,7 +81,28 @@ final class SearchService {
                 continue
             }
             group.enter()
-            let task = session.dataTask(with: makeRequest(url)) { data, resp, err in
+            // 网盘源单独走带重试的拉取（公共实例多节点随机报错）
+            if src.kind == .panJSON {
+                fetchPanWithRetry(url: url, sourceName: src.name, attempts: 3) { list, reason in
+                    defer { group.leave() }
+                    lock.lock()
+                    if list.isEmpty {
+                        outcome.failures.append("\(src.name): \(reason ?? "无结果")")
+                        lock.unlock()
+                    } else {
+                        outcome.okSources.append(src.name)
+                        outcome.torrents.append(contentsOf: list)
+                        lock.unlock()
+                        if let onPartial = onPartial {
+                            let snapshot = Self.dedupe(outcome.torrents)
+                            DispatchQueue.main.async { onPartial(snapshot) }
+                        }
+                    }
+                }
+                continue
+            }
+            var req = makeRequest(url)
+            let task = session.dataTask(with: req) { data, resp, err in
                 defer { group.leave() }
                 var result: [Torrent] = []
                 if let err = err {
@@ -114,6 +135,8 @@ final class SearchService {
                     result = list
                 case .htmlSearch:
                     result = Self.parseHTMLSearch(data, sourceName: src.name)
+                case .panJSON:
+                    result = Self.parsePanSou(data, sourceName: src.name)
                 }
                 let list = result
                 Self.debugLog("源[\(src.name)] HTTP \(http.statusCode) body=\(data.count)B 解析=\(list.count)条")
@@ -142,6 +165,37 @@ final class SearchService {
         }
     }
 
+    /// 网盘源专用拉取：公共实例是多节点轮询，同一请求会随机回 200/400/502，
+    /// 失败后退避重试，命中好节点的概率大幅提高
+    private func fetchPanWithRetry(url: URL, sourceName: String, attempts: Int,
+                                   completion: @escaping ([Torrent], String?) -> Void) {
+        var req = makeRequest(url)
+        req.timeoutInterval = 14
+        session.dataTask(with: req) { data, resp, err in
+            var list: [Torrent] = []
+            var reason = "无响应"
+            if let err = err {
+                reason = err.localizedDescription
+            } else if let http = resp as? HTTPURLResponse {
+                if http.statusCode == 200, let d = data {
+                    list = Self.parsePanSou(d, sourceName: sourceName)
+                    reason = list.isEmpty ? "无结果（可能被限流）" : "HTTP 200"
+                } else {
+                    reason = "HTTP \(http.statusCode)"
+                }
+            }
+            Self.debugLog("网盘源[\(sourceName)] 剩余重试 \(attempts - 1) → \(reason) 解析=\(list.count)")
+            if !list.isEmpty || attempts <= 1 {
+                completion(list, list.isEmpty ? reason : nil)
+                return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) {
+                self.fetchPanWithRetry(url: url, sourceName: sourceName,
+                                       attempts: attempts - 1, completion: completion)
+            }
+        }.resume()
+    }
+
     /// 去重：磁力按 infoHash，网页按详情页 URL；中文标题优先，磁力优先于网页，再做种数降序
     static func dedupe(_ list: [Torrent]) -> [Torrent] {
         var best: [String: Torrent] = [:]
@@ -160,8 +214,9 @@ final class SearchService {
         }
         var result = Array(best.values)
         result.sort { a, b in
-            // 1) 磁力结果优先于网页结果
-            if a.isWebResult != b.isWebResult { return !a.isWebResult }
+            // 1) 磁力 > 网盘 > 网页
+            let ra = a.resultRank, rb = b.resultRank
+            if ra != rb { return ra < rb }
             // 2) 中文标题优先
             let ca = isChineseTitle(a.name), cb = isChineseTitle(b.name)
             if ca != cb { return ca }
@@ -448,7 +503,11 @@ final class SearchService {
             }
         }
 
-        // 2) 提取直链（ed2k / thunder / ftp）—— 这些可以直接下载
+        // 2) 页面里有网盘分享链接（提取码）→ 直接当网盘结果返回
+        let pans = extractPanLinks(html, sourceName: sourceName, catGroup: catGroup, query: query)
+        if !pans.isEmpty { return pans }
+
+        // 3) 提取直链（ed2k / thunder / ftp）—— 这些可以直接下载
         let dlPattern = #"(ed2k://[^\s"'<>]+|thunder://[^\s"'<>]+|ftp://[^\s"'<>]+\.(?:mkv|mp4|avi|rmvb|iso|m2ts|ts|wmv|flv))"#
         if let re = try? NSRegularExpression(pattern: dlPattern, options: [.caseInsensitive]) {
             var seenLinks = Set<String>()
@@ -491,7 +550,7 @@ final class SearchService {
             if !out.isEmpty { return out }
         }
 
-        // 3) 提取网页结果条目（标题 + 详情页）
+        // 4) 提取网页结果条目（标题 + 详情页）
         let host = base?.host ?? ""
         let scheme = base?.scheme ?? "https"
 
@@ -573,6 +632,244 @@ final class SearchService {
         return cleanOut
     }
 
+    // MARK: - 网盘搜索结果（PanSou 协议）
+    /// PanSou 返回格式：
+    /// {"code":0,"data":{"total":N,"merged_by_type":{"quark":[{"url","password","note","datetime"}]}}}
+    /// 兼容全量格式 results[].links[]
+    private struct PanSouLink: Decodable {
+        let url: String?
+        let password: String?
+        let note: String?
+        let type: String?
+        let title: String?
+        let datetime: String?
+    }
+    private struct PanSouGroup: Decodable {
+        let title: String?
+        let note: String?
+        let links: [PanSouLink]?
+    }
+    private struct PanSouData: Decodable {
+        let total: Int?
+        let merged_by_type: [String: [PanSouLink]]?
+        let results: [PanSouGroup]?
+    }
+    private struct PanSouResponse: Decodable {
+        let code: Int?
+        let message: String?
+        let data: PanSouData?
+    }
+
+    /// 解析 PanSou 网盘搜索结果
+    static func parsePanSou(_ data: Data, sourceName: String) -> [Torrent] {
+        guard let resp = try? JSONDecoder().decode(PanSouResponse.self, from: data) else { return [] }
+        if let code = resp.code, code != 0 { return [] }
+        guard let d = resp.data else { return [] }
+
+        var out: [Torrent] = []
+        var seen = Set<String>()
+
+        func add(_ rawURL: String, password: String?, title: String?, declaredType: String?) {
+            let url = cleanPanURL(rawURL)
+            guard !url.isEmpty else { return }
+            let key = url.lowercased()
+            if seen.contains(key) { return }
+            seen.insert(key)
+
+            // 磁力型结果：当成普通磁力处理
+            if url.lowercased().hasPrefix("magnet:"),
+               let h = firstMatch(#"urn:btih:([a-zA-Z0-9]{32,40})"#, in: url)?.first {
+                out.append(Torrent(name: cleanTitle(title) ?? "magnet-\(h.prefix(8))",
+                                   infoHash: h.uppercased(), sizeBytes: 0, seeders: 0, leechers: 0,
+                                   category: "其他", added: nil, sourceName: sourceName))
+                return
+            }
+            let disk = CloudDisk.detect(url) ?? CloudDisk(rawValue: (declaredType ?? "").lowercased()) ?? .other
+            var name = cleanTitle(title) ?? "\(disk.label) 资源"
+            if name.count > 150 { name = String(name.prefix(150)) }
+            out.append(Torrent(name: name, infoHash: "", sizeBytes: 0, seeders: 0, leechers: 0,
+                               category: "网盘", added: nil, sourceName: sourceName,
+                               webURL: url, catGroup: disk.label,
+                               panType: disk.rawValue,
+                               panPassword: (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+
+        for (type, links) in d.merged_by_type ?? [:] {
+            for l in links {
+                add(l.url ?? "", password: l.password, title: l.note ?? l.title,
+                    declaredType: l.type ?? type)
+            }
+        }
+        for g in d.results ?? [] {
+            for l in g.links ?? [] {
+                add(l.url ?? "", password: l.password, title: l.note ?? l.title ?? g.title ?? g.note,
+                    declaredType: l.type)
+            }
+        }
+        return out
+    }
+
+    /// 去掉分享链接尾巴上的 HTML 垃圾（PanSou 的 TG 源常见 `</p>`）
+    static func cleanPanURL(_ s: String) -> String {
+        var u = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        u = decodeEntities(u)
+        if let r = u.range(of: #"[\s\"'<>]\"#, options: .regularExpression) {
+            u = String(u[u.startIndex..<r.lowerBound])
+        }
+        // 百度/夸克链接的 ?pwd= 参数保留，其他尾部标点去掉
+        while let last = u.last, ")）】。，,、>”\"".contains(last) {
+            u.removeLast()
+        }
+        guard u.lowercased().hasPrefix("http") || u.lowercased().hasPrefix("magnet:") else { return "" }
+        return u
+    }
+
+    /// 清掉网盘标题里的标签与多余空白
+    static func cleanTitle(_ s: String?) -> String? {
+        guard var t = s else { return nil }
+        t = decodeEntities(stripTags(t))
+        if let re = try? NSRegularExpression(pattern: #"\s+"#) {
+            t = re.stringByReplacingMatches(in: t, options: [],
+                                            range: NSRange(location: 0, length: (t as NSString).length),
+                                            withTemplate: " ")
+        }
+        t = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.count >= 2 ? t : nil
+    }
+
+    // MARK: - 页面里的网盘分享链接
+    /// 从任意页面/文本里提取网盘分享链接，连标题和提取码一起抽出来
+    static func extractPanLinks(_ html: String, sourceName: String,
+                                catGroup: String, query: String = "") -> [Torrent] {
+        let ns = html as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let hosts = "pan\\.baidu\\.com/s/|pan\\.quark\\.cn/s/|drive\\.uc\\.cn/s/|fast\\.uc\\.cn/s/"
+            + "|(?:www\\.)?(?:aliyundrive|alipan)\\.com/s/|cloud\\.189\\.cn/t/"
+            + "|caiyun\\.139\\.com/(?:w|web)/|pan\\.xunlei\\.com/s/|115\\.com/s/"
+            + "|(?:www\\.)?123pan\\.com/s/|mypikpak\\.com/s/"
+            + "|(?:[a-z0-9-]+\\.)?lanzou[a-z]*\\.com/[a-zA-Z0-9]|share\\.weiyun\\.com/"
+        let pattern = "https?://(?:\(hosts))[^\\s\"'<>]{1,120}"
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+
+        var out: [Torrent] = []
+        var seen = Set<String>()
+        // 这些不是资源标题，是页面导航
+        let navWords: Set<String> = ["下载", "立即下载", "点击下载", "网盘下载", "查看更多", "更多",
+                                     "首页", "详情", "查看", "链接", "获取", "保存", "百度网盘",
+                                     "夸克网盘", "阿里云盘", "提取码", "密码", "视频", "在线观看"]
+
+        for m in re.matches(in: html, options: [], range: full) {
+            let url = cleanPanURL(ns.substring(with: m.range))
+            guard !url.isEmpty else { continue }
+            let key = url.lowercased()
+            if seen.contains(key) { continue }
+            seen.insert(key)
+
+            // 上下文只取链接附近一小段，否则同页多条资源会互相串标题和提取码
+            let beforeStart = max(0, m.range.location - 220)
+            let beforeCtx = ns.substring(with: NSRange(location: beforeStart,
+                                                       length: m.range.location - beforeStart))
+            let afterEnd = min(ns.length, m.range.upperBound + 150)
+            let afterCtx = ns.substring(with: NSRange(location: m.range.upperBound,
+                                                      length: afterEnd - m.range.upperBound))
+
+            let disk = CloudDisk.detect(url) ?? .other
+
+            // 提取码：先看链接自带参数，再看链接之后的紧邻文字，最后才看前面的
+            // 截到下一个链接出现之前，避免把别的资源的提取码串过来
+            var pwd = panPassword(in: url)
+            if pwd == nil {
+                let afterSeg = segmentBeforeNextURL(String(afterCtx.prefix(80)))
+                pwd = panPassword(in: decodeEntities(stripTags(afterSeg)))
+            }
+            if pwd == nil {
+                let beforeSeg = segmentAfterLastURL(tail(beforeCtx, 45))
+                pwd = panPassword(in: decodeEntities(stripTags(beforeSeg)))
+            }
+            var pass = pwd ?? ""
+            if pass.count > 8 { pass = String(pass.prefix(8)) }
+
+            // 标题：优先用链接前面最近的 <a> 文本，其次看后面
+            var title = nearestAnchorTitle(beforeCtx, blacklist: navWords)
+            if title.isEmpty { title = nearestAnchorTitle(afterCtx, blacklist: navWords) }
+            if title.isEmpty { title = plainFragment(beforeCtx, url: url) ?? "" }
+            if title.isEmpty { title = plainFragment(afterCtx, url: url) ?? "" }
+            if title.count < 2 { title = "\(disk.label) 资源" }
+
+            out.append(Torrent(name: title, infoHash: "", sizeBytes: 0, seeders: 0, leechers: 0,
+                               category: "网盘", added: nil, sourceName: sourceName,
+                               webURL: url, catGroup: catGroup.isEmpty ? disk.label : catGroup,
+                               panType: disk.rawValue, panPassword: pass))
+            if out.count >= 80 { break }
+        }
+        return out
+    }
+
+    /// 取字符串末尾 n 个字符
+    private static func tail(_ s: String, _ n: Int) -> String {
+        guard s.count > n else { return s }
+        return String(s.suffix(n))
+    }
+
+    /// 截到第一个新链接出现之前
+    private static func segmentBeforeNextURL(_ s: String) -> String {
+        guard let r = s.range(of: "http", options: .caseInsensitive) else { return s }
+        return String(s[s.startIndex..<r.lowerBound])
+    }
+
+    /// 取最后一个链接之后的部分
+    private static func segmentAfterLastURL(_ s: String) -> String {
+        guard let r = s.range(of: "http", options: [.caseInsensitive, .backwards]) else { return s }
+        return String(s[r.lowerBound...])
+    }
+
+    /// 在片段里找最后一个像标题的锚点文本
+    private static func nearestAnchorTitle(_ chunk: String, blacklist: Set<String>) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"<a\s[^>]*>([^<]{3,100})</a>"#,
+                                               options: [.caseInsensitive]) else { return "" }
+        let ns = chunk as NSString
+        let matches = re.matches(in: chunk, options: [], range: NSRange(location: 0, length: ns.length))
+        for m in matches.reversed() {
+            guard m.numberOfRanges > 1,
+                  let t = cleanTitle(ns.substring(with: m.range(at: 1))) else { continue }
+            if blacklist.contains(t) { continue }
+            if t.count < 3 { continue }
+            return t
+        }
+        return ""
+    }
+
+    /// 从纯文本片段里抽一个像标题的短句（没锚点时的兜底）
+    private static func plainFragment(_ chunk: String, url: String) -> String? {
+        var plain = decodeEntities(stripTags(chunk))
+        plain = plain.replacingOccurrences(of: url, with: " ")
+        let parts = plain.components(separatedBy: .whitespacesAndNewlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter {
+                $0.count >= 3 && $0.count <= 60
+                && !$0.lowercased().contains("://")
+                && !$0.hasSuffix("）") && !$0.hasPrefix("（")
+            }
+        return parts.last
+    }
+
+    /// 从链接参数或文字里找提取码
+    static func panPassword(in text: String) -> String? {
+        if let g = firstMatch(#"[?&](?:pwd|password|code|extract_code)=([a-zA-Z0-9]{2,10})"#, in: text),
+           let v = g.first, !v.isEmpty { return v }
+        if let g = firstMatch(#"(?:提取码|密码|访问码|pwd)[^\x{4e00}-\x{9fff}a-zA-Z0-9]{0,20}([a-zA-Z0-9]{4,8})"#, in: text),
+           let v = g.first, !v.isEmpty { return v }
+        return nil
+    }
+
+    private static func lastMatch(_ pattern: String, in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = text as NSString
+        let matches = re.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        guard let m = matches.last, m.numberOfRanges > 1 else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+
     private struct ApiBayItem: Decodable {
         let id: String?
         let name: String?
@@ -641,7 +938,8 @@ final class SearchService {
                 #"magnet:\?xt=urn:btih:[^"'\s<>&]+"#,
                 #"ed2k://[^\s"'<>]+"#,
                 #"thunder://[^\s"'<>]+"#,
-                #"https?://[^\s"'<>]+\.torrent"#
+                #"https?://[^\s"'<>]+\.torrent"#,
+                #"https?://(?:pan\.baidu\.com/s/|pan\.quark\.cn/s/|drive\.uc\.cn/s/|(?:www\.)?(?:aliyundrive|alipan)\.com/s/|cloud\.189\.cn/t/|pan\.xunlei\.com/s/|115\.com/s/|(?:www\.)?123pan\.com/s/|(?:[a-z0-9-]+\.)?lanzou[a-z]*\.com/)[^\s"'<>]{1,120}"#
             ]
             let ns = html as NSString
             for p in patterns {
@@ -677,7 +975,7 @@ final class SearchService {
             }
             group.enter()
             var req = makeRequest(url)
-            req.timeoutInterval = 8
+            req.timeoutInterval = (src.kind == .panJSON) ? 20 : 8
             let task = session.dataTask(with: req) { data, resp, err in
                 defer { group.leave() }
                 var ok = false
@@ -688,6 +986,8 @@ final class SearchService {
                         ok = !Self.parseAPIBay(d, sourceName: src.name).isEmpty
                     case .htmlSearch:
                         ok = true   // 页面能打开就算可用
+                    case .panJSON:
+                        ok = !Self.parsePanSou(d, sourceName: src.name).isEmpty
                     }
                 }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? -1

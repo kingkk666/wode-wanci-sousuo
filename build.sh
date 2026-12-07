@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 APP_NAME="我的万磁搜索"
 DMG_NAME="我的万磁搜索"
 BUNDLE_ID="com.wanci.search"
-VERSION="1.0.0"
+VERSION="1.1.0"
 SDK="$(xcrun --show-sdk-path)"
 BUILD="build"
 DIST="dist"
@@ -81,12 +81,12 @@ mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/应用程序"
 hdiutil create -volname "$DMG_NAME" -srcfolder "$STAGE" -ov -format UDZO \
-        "$DIST/${DMG_NAME}.dmg" >/dev/null
+        "$DIST/wode-wanci-sousuo-${VERSION}.dmg" >/dev/null
 
 echo
 echo "==============================="
 echo " 打包完成"
 echo " App : $(pwd)/$APP"
-echo " DMG : $(pwd)/$DIST/${DMG_NAME}.dmg"
+echo " DMG : $(pwd)/$DIST/wode-wanci-sousuo-${VERSION}.dmg"
 echo "==============================="
-du -sh "$APP" "$DIST/${DMG_NAME}.dmg"
+du -sh "$APP" "$DIST/wode-wanci-sousuo-${VERSION}.dmg"

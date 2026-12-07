@@ -300,6 +300,7 @@ final class MainWindowController: NSWindowController,
         // 右键菜单
         let menu = NSMenu()
         menu.addItem(withTitle: "复制磁力链接", action: #selector(copySelected), keyEquivalent: "")
+        menu.addItem(withTitle: "复制提取码", action: #selector(copyPanPassword), keyEquivalent: "")
         menu.addItem(withTitle: "用浏览器打开", action: #selector(openSelectedInBrowser), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "复制名称", action: #selector(copyNames), keyEquivalent: "")
@@ -380,10 +381,11 @@ final class MainWindowController: NSWindowController,
         copyBtn.isEnabled = !merged.isEmpty
         openBtn.isEnabled = !merged.isEmpty
         let magN = merged.filter { !$0.isWebResult }.count
-        let webN = merged.filter { $0.isWebResult }.count
+        let panN = merged.filter { $0.isPanResult }.count
+        let webN = merged.filter { $0.isWebResult && !$0.isPanResult }.count
         if isSearching {
             statusLabel.textColor = .secondaryLabelColor
-            statusLabel.stringValue = "已找到 \(merged.count) 条（磁力 \(magN) · 网页 \(webN)），搜索中…"
+            statusLabel.stringValue = "已找到 \(merged.count) 条（磁力 \(magN) · 网盘 \(panN) · 网页 \(webN)），搜索中…"
         }
     }
 
@@ -405,8 +407,9 @@ final class MainWindowController: NSWindowController,
         pageLabel.stringValue = "第 \(page) 页"
 
         let magN = torrents.filter { !$0.isWebResult }.count
-        let webN = torrents.filter { $0.isWebResult }.count
-        var msg = "找到 \(torrents.count) 条（磁力 \(magN) · 网页 \(webN)）"
+        let panN = torrents.filter { $0.isPanResult }.count
+        let webN = torrents.filter { $0.isWebResult && !$0.isPanResult }.count
+        var msg = "找到 \(torrents.count) 条（磁力 \(magN) · 网盘 \(panN) · 网页 \(webN)）"
         if !magOkSources.isEmpty {
             msg += " · 磁力源: " + magOkSources.joined(separator: "、")
         }
@@ -509,7 +512,7 @@ final class MainWindowController: NSWindowController,
         switch colID {
         case "name":
             tf.stringValue = t.name
-            tf.toolTip = t.name
+            tf.toolTip = t.isPanResult ? t.panCopyText : t.name
         case "size":
             tf.stringValue = t.sizeText
             tf.alignment = .right
@@ -522,14 +525,14 @@ final class MainWindowController: NSWindowController,
             tf.alignment = .right
             tf.textColor = .secondaryLabelColor
         case "category":
-            tf.stringValue = t.category
+            tf.stringValue = t.categoryText
             tf.textColor = .secondaryLabelColor
         case "added":
             tf.stringValue = t.addedText
             tf.textColor = .secondaryLabelColor
         case "source":
-            tf.stringValue = t.isWebResult ? "🌐 " + t.catGroup : t.sourceName
-            tf.textColor = .secondaryLabelColor
+            tf.stringValue = t.sourceText
+            tf.textColor = t.isPanResult ? NSColor.systemBlue : .secondaryLabelColor
         default:
             tf.stringValue = ""
         }
@@ -551,9 +554,10 @@ final class MainWindowController: NSWindowController,
     @objc func copySelected() {
         let items = selectedTorrents
         guard !items.isEmpty else { NSSound.beep(); return }
-        let magnets = items.filter { !$0.infoHash.isEmpty }
+        // 磁力结果和网盘结果都能复制（网盘复制「链接 + 提取码」）
+        let copyable = items.filter { !$0.infoHash.isEmpty || $0.isPanResult }
         // 选中的全是网页结果 → 直接用浏览器打开第一条
-        if magnets.isEmpty {
+        if copyable.isEmpty {
             if let first = items.first, let u = URL(string: first.webURL) {
                 NSWorkspace.shared.open(u)
                 statusLabel.stringValue = "网页结果，已在浏览器打开：\(first.name.prefix(40))"
@@ -561,17 +565,51 @@ final class MainWindowController: NSWindowController,
             }
             return
         }
-        let text = magnets.map { $0.magnet }.joined(separator: "\n")
+        let text = copyable.map { $0.magnet }.joined(separator: "\n")
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-        var msg = magnets.count == 1
-            ? "已复制磁力链接：\(magnets[0].name.prefix(48))"
-            : "已复制 \(magnets.count) 条磁力链接"
-        if magnets.count < items.count {
-            msg += "（跳过 \(items.count - magnets.count) 条网页结果）"
+        var msg: String
+        if copyable.count == 1 {
+            let t = copyable[0]
+            if t.isPanResult {
+                let disk = t.panDisk?.short ?? "网盘"
+                msg = t.panPassword.isEmpty
+                    ? "已复制 \(disk) 链接：\(t.name.prefix(40))"
+                    : "已复制 \(disk) 链接 + 提取码 \(t.panPassword)：\(t.name.prefix(32))"
+            } else {
+                msg = "已复制磁力链接：\(t.name.prefix(48))"
+            }
+        } else {
+            let panN = copyable.filter { $0.isPanResult }.count
+            msg = panN > 0
+                ? "已复制 \(copyable.count) 条链接（其中网盘 \(panN) 条，带提取码）"
+                : "已复制 \(copyable.count) 条磁力链接"
+        }
+        if copyable.count < items.count {
+            msg += "（跳过 \(items.count - copyable.count) 条网页结果）"
         }
         statusLabel.stringValue = msg
+        statusLabel.textColor = .secondaryLabelColor
+    }
+
+    /// 只复制网盘提取码
+    @objc func copyPanPassword() {
+        let pans = selectedTorrents.filter { $0.isPanResult && !$0.panPassword.isEmpty }
+        guard let first = pans.first else {
+            statusLabel.stringValue = "选中的结果里没有提取码"
+            statusLabel.textColor = .systemOrange
+            NSSound.beep()
+            return
+        }
+        let text = pans.count == 1 ? first.panPassword
+                                   : pans.map { $0.panPassword }.joined(separator: "\n")
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        statusLabel.stringValue = pans.count == 1
+            ? "已复制提取码 \(first.panPassword)"
+            : "已复制 \(pans.count) 个提取码"
         statusLabel.textColor = .secondaryLabelColor
     }
 
@@ -583,9 +621,26 @@ final class MainWindowController: NSWindowController,
         pb.setString(items.map { $0.name }.joined(separator: "\n"), forType: .string)
     }
 
-    /// 打开：磁力交给下载器；直链直接下载；网页结果先抓详情页找下载链接
+    /// 打开：磁力交给下载器；网盘开浏览器并复制提取码；直链直接下载；网页结果先抓详情页找下载链接
     @objc func openSelected() {
         guard let first = selectedTorrents.first else { NSSound.beep(); return }
+
+        // 网盘结果：浏览器打开分享页，提取码自动进剪贴板
+        if first.isPanResult, let u = URL(string: first.webURL) {
+            NSWorkspace.shared.open(u)
+            let disk = first.panDisk?.label ?? "网盘"
+            if !first.panPassword.isEmpty {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(first.panPassword, forType: .string)
+                statusLabel.stringValue = "已打开\(disk)，提取码 \(first.panPassword) 已复制"
+                statusLabel.textColor = .systemGreen
+            } else {
+                statusLabel.stringValue = "已打开\(disk)：\(first.name.prefix(45))"
+                statusLabel.textColor = .secondaryLabelColor
+            }
+            return
+        }
 
         if first.isWebResult {
             let low = first.webURL.lowercased()
@@ -612,7 +667,11 @@ final class MainWindowController: NSWindowController,
                     pb.clearContents()
                     pb.setString(links.joined(separator: "\n"), forType: .string)
                     if let u = URL(string: link) { NSWorkspace.shared.open(u) }
-                    self.statusLabel.stringValue = "找到 \(links.count) 个下载链接，已复制并提交下载器"
+                    if let disk = CloudDisk.detect(link) {
+                        self.statusLabel.stringValue = "找到 \(links.count) 个\(disk.label)链接，已复制并打开"
+                    } else {
+                        self.statusLabel.stringValue = "找到 \(links.count) 个下载链接，已复制并提交下载器"
+                    }
                     self.statusLabel.textColor = .systemGreen
                 } else {
                     if let u = URL(string: first.webURL) { NSWorkspace.shared.open(u) }

@@ -1,6 +1,71 @@
 import Foundation
 
-// MARK: - 单条搜索结果（磁力 或 网页）
+// MARK: - 网盘类型
+/// 用来识别一条结果属于哪个网盘
+enum CloudDisk: String, CaseIterable {
+    case baidu, quark, uc, aliyun, tianyi, mobile, xunlei
+    case pan115 = "115"
+    case pan123 = "123"
+    case pikpak, lanzou, weiyun, other
+
+    /// 中文全称
+    var label: String {
+        switch self {
+        case .baidu:   return "百度网盘"
+        case .quark:   return "夸克网盘"
+        case .uc:      return "UC 网盘"
+        case .aliyun:  return "阿里云盘"
+        case .tianyi:  return "天翼云盘"
+        case .mobile:  return "移动云盘"
+        case .xunlei:  return "迅雷网盘"
+        case .pan115:  return "115 网盘"
+        case .pan123:  return "123 网盘"
+        case .pikpak:  return "PikPak"
+        case .lanzou:  return "蓝奏云"
+        case .weiyun:  return "腾讯微云"
+        case .other:   return "其他网盘"
+        }
+    }
+
+    /// 表格里用的短名
+    var short: String {
+        switch self {
+        case .baidu:   return "百度"
+        case .quark:   return "夸克"
+        case .uc:      return "UC"
+        case .aliyun:  return "阿里"
+        case .tianyi:  return "天翼"
+        case .mobile:  return "移动"
+        case .xunlei:  return "迅雷"
+        case .pan115:  return "115"
+        case .pan123:  return "123"
+        case .pikpak:  return "PikPak"
+        case .lanzou:  return "蓝奏"
+        case .weiyun:  return "微云"
+        case .other:   return "网盘"
+        }
+    }
+
+    /// 从分享链接判断网盘类型（判断不出来返回 nil）
+    static func detect(_ url: String) -> CloudDisk? {
+        let s = url.lowercased()
+        if s.contains("pan.baidu.com") || s.contains("eyun.baidu.com") { return .baidu }
+        if s.contains("pan.quark.cn") { return .quark }
+        if s.contains("drive.uc.cn") || s.contains("fast.uc.cn") { return .uc }
+        if s.contains("aliyundrive.com") || s.contains("alipan.com") { return .aliyun }
+        if s.contains("cloud.189.cn") { return .tianyi }
+        if s.contains("caiyun.139.com") || s.contains("yun.139.com") { return .mobile }
+        if s.contains("pan.xunlei.com") { return .xunlei }
+        if s.contains("115.com/s/") || s.contains("115cdn.com/s/") { return .pan115 }
+        if s.contains("123pan.com") || s.contains("123684.com") || s.contains("123865.com") { return .pan123 }
+        if s.contains("mypikpak.com") { return .pikpak }
+        if s.contains("lanzou") || s.contains("lanzt") || s.contains("lanzn") { return .lanzou }
+        if s.contains("share.weiyun.com") { return .weiyun }
+        return nil
+    }
+}
+
+// MARK: - 单条搜索结果（磁力 / 网盘 / 网页）
 struct Torrent: Codable, Equatable {
     var name: String
     var infoHash: String
@@ -14,15 +79,51 @@ struct Torrent: Codable, Equatable {
     var webURL: String = ""
     /// 来源分类组：磁力搜索 / 影视下载 / 剧集动漫综艺 / 音乐歌曲 / 其他
     var catGroup: String = "磁力搜索"
+    /// 网盘结果：分享链接所属网盘（CloudDisk 的 rawValue），空表示不是网盘结果
+    var panType: String = ""
+    /// 网盘提取码
+    var panPassword: String = ""
 
     /// 是否为网页结果（没有 magnet，只能打开详情页）
     var isWebResult: Bool { infoHash.isEmpty && !webURL.isEmpty }
 
-    /// 生成 magnet 链接（网页结果返回详情页地址）
+    /// 是否为网盘资源
+    var isPanResult: Bool { !panType.isEmpty }
+
+    /// 网盘类型
+    var panDisk: CloudDisk? { CloudDisk(rawValue: panType) }
+
+    /// 表格「来源」列的文字
+    var sourceText: String {
+        if isPanResult { return "☁️ " + (panDisk?.short ?? "网盘") }
+        if isWebResult { return "🌐 " + catGroup }
+        return sourceName
+    }
+
+    /// 表格「类型」列的文字
+    var categoryText: String {
+        if isPanResult { return "网盘" }
+        return category
+    }
+
+    /// 生成 magnet 链接（网盘结果 = 链接 + 提取码，网页结果 = 详情页地址）
     var magnet: String {
+        if isPanResult { return panCopyText }
         if infoHash.isEmpty { return webURL }
         let dn = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? name
         return "magnet:?xt=urn:btih:\(infoHash)&dn=\(dn)"
+    }
+
+    /// 网盘结果的复制文本：链接 + 提取码
+    var panCopyText: String {
+        guard !panPassword.isEmpty else { return webURL }
+        return "\(webURL) 提取码:\(panPassword)"
+    }
+
+    /// 排序权重：磁力 0 < 网盘 1 < 网页 2
+    var resultRank: Int {
+        if isPanResult { return 1 }
+        return isWebResult ? 2 : 0
     }
 
     var sizeText: String {
@@ -43,18 +144,23 @@ struct Torrent: Codable, Equatable {
     /// 按类型排序用的主键：做种数
     var sortKey: Int { seeders }
 
-    var seedersText: String { seeders > 0 ? "\(seeders)" : (isWebResult ? "网页" : "0") }
+    var seedersText: String {
+        if isPanResult { return "—" }
+        return seeders > 0 ? "\(seeders)" : (isWebResult ? "网页" : "0")
+    }
 }
 
 // MARK: - 搜索源定义
 enum SourceKind: String, Codable, CaseIterable {
     case apibayJSON   // apibay 风格 JSON 数组
     case htmlSearch   // 通用 HTML 结果页（从中提取 magnet 链接）
+    case panJSON      // PanSou 协议网盘搜索 JSON（merged_by_type）
 
     var label: String {
         switch self {
         case .apibayJSON: return "API (JSON)"
         case .htmlSearch: return "网页 (HTML)"
+        case .panJSON:    return "网盘 (PanSou)"
         }
     }
 }
@@ -116,6 +222,15 @@ enum DefaultSources {
                                  urlTemplate: "https://so.ttbt.top/list.php?key={query}&page={page}",
                                  kind: .htmlSearch, enabled: true))
 
+        // ——— 网盘源（PanSou 协议：返回百度/夸克/阿里/UC/天翼等分享链接）
+        // 公共服务不稳定，同名源并行，哪个先回来先用哪个；自建实例可直接改这里
+        list.append(SearchSource(name: "☁️ 盘搜 PanSou",
+                                 urlTemplate: "https://so.252035.xyz/api/search?kw={query}&res=merge&src=all",
+                                 kind: .panJSON, enabled: true))
+        list.append(SearchSource(name: "☁️ 盘搜 PanSou 备用",
+                                 urlTemplate: "https://pansou.app/api/search?kw={query}&res=merge&src=all",
+                                 kind: .panJSON, enabled: true))
+
         // ——— 英文/通用源（兑底）———
         list.append(SearchSource(name: "APIBay 主站",
                                  urlTemplate: "https://apibay.org/q.php?q={query}&cat={cat}",
@@ -160,11 +275,18 @@ final class SourceStore {
 
     func load() {
         let d = UserDefaults.standard
-        let currentVersion = 6
+        let currentVersion = 7
         let storedVersion = d.integer(forKey: "sources.version")
-        if storedVersion < currentVersion {
-            // 旧配置迁移：换成新版默认源（中文源在前）
-            sources = DefaultSources.make()
+        guard storedVersion >= currentVersion else {
+            // 旧配置升级：保留用户自己加的源，把新增的默认源补进去
+            let old = (try? Data(contentsOf: file))
+                .flatMap { try? JSONDecoder().decode([SearchSource].self, from: $0) } ?? []
+            var merged = old
+            let existing = Set(old.map { $0.urlTemplate })
+            for def in DefaultSources.make() where !existing.contains(def.urlTemplate) {
+                merged.append(def)
+            }
+            sources = merged.isEmpty ? DefaultSources.make() : merged
             save()
             d.set(currentVersion, forKey: "sources.version")
             return
@@ -294,6 +416,17 @@ enum ChineseSites {
         .init(name: "磁力盒子",        template: "https://cilihezi.top/?s={query}", cat: "磁力搜索"),
         .init(name: "乾坤磁力",        template: "https://qiankun6.com/?s={query}", cat: "磁力搜索"),
         .init(name: "BT 导航 244442",  template: "https://www.244442.xyz/?s={query}", cat: "磁力搜索"),
+
+        // ——— 网盘资源（网盘搜索引擎，在浏览器里搜）———
+        .init(name: "PanSou 盘搜",      template: "https://so.252035.xyz/?kw={query}", cat: "网盘资源"),
+        .init(name: "许搜网盘",        template: "https://xusou.cn/search?q={query}", cat: "网盘资源"),
+        .init(name: "易搜 yiso",       template: "https://yiso.fun/search?q={query}", cat: "网盘资源"),
+        .init(name: "罗马盘",          template: "https://www.luomapan.xyz/?s={query}", cat: "网盘资源"),
+        .init(name: "小白盘",          template: "https://xiaobaipan.com/?s={query}", cat: "网盘资源"),
+        .init(name: "玉米盘",          template: "https://www.yubaipan.com/?s={query}", cat: "网盘资源"),
+        .init(name: "恩菲盘",          template: "https://www.enfi.vip/?s={query}", cat: "网盘资源"),
+        .init(name: "阿里盘搜",        template: "https://alipansou.com/search?q={query}", cat: "网盘资源"),
+        .init(name: "超能搜",          template: "https://www.chaonengsou.com/", cat: "网盘资源"),
 
         // ——— 影视下载（电影为主）———
         .init(name: "电影天堂",        template: "https://www.dytt8899.com/search?q={query}", cat: "影视下载"),
