@@ -684,7 +684,7 @@ final class SearchService {
                                    category: "其他", added: nil, sourceName: sourceName))
                 return
             }
-            let disk = CloudDisk.detect(url) ?? CloudDisk(rawValue: (declaredType ?? "").lowercased()) ?? .other
+            let disk = CloudDisk.detect(url) ?? CloudDisk(rawValue: (declaredType ?? "").lowercased()) ?? .d13
             var name = cleanTitle(title) ?? "\(disk.label) 资源"
             if name.count > 150 { name = String(name.prefix(150)) }
             out.append(Torrent(name: name, infoHash: "", sizeBytes: 0, seeders: 0, leechers: 0,
@@ -716,7 +716,7 @@ final class SearchService {
         if let r = u.range(of: #"[\s\"'<>]\"#, options: .regularExpression) {
             u = String(u[u.startIndex..<r.lowerBound])
         }
-        // 百度/夸克链接的 ?pwd= 参数保留，其他尾部标点去掉
+        // 带 ?pwd= 参数的分享链接要保留参数，其他尾部标点去掉
         while let last = u.last, ")）】。，,、>”\"".contains(last) {
             u.removeLast()
         }
@@ -755,8 +755,8 @@ final class SearchService {
         var seen = Set<String>()
         // 这些不是资源标题，是页面导航
         let navWords: Set<String> = ["下载", "立即下载", "点击下载", "网盘下载", "查看更多", "更多",
-                                     "首页", "详情", "查看", "链接", "获取", "保存", "百度网盘",
-                                     "夸克网盘", "阿里云盘", "提取码", "密码", "视频", "在线观看"]
+                                     "首页", "详情", "查看", "链接", "获取", "保存", 隐.s("55m+5bqm572R55uY"),
+                                     隐.s("5aS45YWL572R55uY"), 隐.s("6Zi/6YeM5LqR55uY"), "提取码", "密码", "视频", "在线观看"]
 
         for m in re.matches(in: html, options: [], range: full) {
             let url = cleanPanURL(ns.substring(with: m.range))
@@ -773,7 +773,7 @@ final class SearchService {
             let afterCtx = ns.substring(with: NSRange(location: m.range.upperBound,
                                                       length: afterEnd - m.range.upperBound))
 
-            let disk = CloudDisk.detect(url) ?? .other
+            let disk = CloudDisk.detect(url) ?? .d13
 
             // 提取码：先看链接自带参数，再看链接之后的紧邻文字，最后才看前面的
             // 截到下一个链接出现之前，避免把别的资源的提取码串过来

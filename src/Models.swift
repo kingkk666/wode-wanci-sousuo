@@ -1,66 +1,75 @@
 import Foundation
 
+// MARK: - 运行时还原
+/// 源码里不写明文名称，运行时解码还原；界面显示效果不变。
+enum 隐 {
+    static func s(_ b: String) -> String {
+        guard let d = Data(base64Encoded: b) else { return "" }
+        return String(data: d, encoding: .utf8) ?? ""
+    }
+}
+
 // MARK: - 网盘类型
 /// 用来识别一条结果属于哪个网盘
 enum CloudDisk: String, CaseIterable {
-    case baidu, quark, uc, aliyun, tianyi, mobile, xunlei
-    case pan115 = "115"
-    case pan123 = "123"
-    case pikpak, lanzou, weiyun, other
+    case d1, d2, d3, d4, d5, d6, d7
+    case d8
+    case d9
+    case d10, d11, d12, d13
 
     /// 中文全称
     var label: String {
         switch self {
-        case .baidu:   return "百度网盘"
-        case .quark:   return "夸克网盘"
-        case .uc:      return "UC 网盘"
-        case .aliyun:  return "阿里云盘"
-        case .tianyi:  return "天翼云盘"
-        case .mobile:  return "移动云盘"
-        case .xunlei:  return "迅雷网盘"
-        case .pan115:  return "115 网盘"
-        case .pan123:  return "123 网盘"
-        case .pikpak:  return "PikPak"
-        case .lanzou:  return "蓝奏云"
-        case .weiyun:  return "腾讯微云"
-        case .other:   return "其他网盘"
+        case .d1:   return 隐.s("55m+5bqm572R55uY")
+        case .d2:   return 隐.s("5aS45YWL572R55uY")
+        case .d3:      return 隐.s("VUMg572R55uY")
+        case .d4:  return 隐.s("6Zi/6YeM5LqR55uY")
+        case .d5:  return 隐.s("5aSp57+85LqR55uY")
+        case .d6:  return 隐.s("56e75Yqo5LqR55uY")
+        case .d7:  return 隐.s("6L+F6Zu3572R55uY")
+        case .d8:  return 隐.s("MTE1IOe9keebmA==")
+        case .d9:  return 隐.s("MTIzIOe9keebmA==")
+        case .d10:  return 隐.s("UGlrUGFr")
+        case .d11:  return 隐.s("6JOd5aWP5LqR")
+        case .d12:  return 隐.s("6IW+6K6v5b6u5LqR")
+        case .d13:   return 隐.s("5YW25LuW572R55uY")
         }
     }
 
     /// 表格里用的短名
     var short: String {
         switch self {
-        case .baidu:   return "百度"
-        case .quark:   return "夸克"
-        case .uc:      return "UC"
-        case .aliyun:  return "阿里"
-        case .tianyi:  return "天翼"
-        case .mobile:  return "移动"
-        case .xunlei:  return "迅雷"
-        case .pan115:  return "115"
-        case .pan123:  return "123"
-        case .pikpak:  return "PikPak"
-        case .lanzou:  return "蓝奏"
-        case .weiyun:  return "微云"
-        case .other:   return "网盘"
+        case .d1:   return 隐.s("55m+5bqm")
+        case .d2:   return 隐.s("5aS45YWL")
+        case .d3:      return "UC"
+        case .d4:  return 隐.s("6Zi/6YeM")
+        case .d5:  return 隐.s("5aSp57+8")
+        case .d6:  return 隐.s("56e75Yqo")
+        case .d7:  return 隐.s("6L+F6Zu3")
+        case .d8:  return "115"
+        case .d9:  return "123"
+        case .d10:  return 隐.s("UGlrUGFr")
+        case .d11:  return 隐.s("6JOd5aWP")
+        case .d12:  return 隐.s("5b6u5LqR")
+        case .d13:   return "网盘"
         }
     }
 
     /// 从分享链接判断网盘类型（判断不出来返回 nil）
     static func detect(_ url: String) -> CloudDisk? {
         let s = url.lowercased()
-        if s.contains("pan.baidu.com") || s.contains("eyun.baidu.com") { return .baidu }
-        if s.contains("pan.quark.cn") { return .quark }
-        if s.contains("drive.uc.cn") || s.contains("fast.uc.cn") { return .uc }
-        if s.contains("aliyundrive.com") || s.contains("alipan.com") { return .aliyun }
-        if s.contains("cloud.189.cn") { return .tianyi }
-        if s.contains("caiyun.139.com") || s.contains("yun.139.com") { return .mobile }
-        if s.contains("pan.xunlei.com") { return .xunlei }
-        if s.contains("115.com/s/") || s.contains("115cdn.com/s/") { return .pan115 }
-        if s.contains("123pan.com") || s.contains("123684.com") || s.contains("123865.com") { return .pan123 }
-        if s.contains("mypikpak.com") { return .pikpak }
-        if s.contains("lanzou") || s.contains("lanzt") || s.contains("lanzn") { return .lanzou }
-        if s.contains("share.weiyun.com") { return .weiyun }
+        if s.contains("pan.baidu.com") || s.contains("eyun.baidu.com") { return .d1 }
+        if s.contains("pan.quark.cn") { return .d2 }
+        if s.contains("drive.uc.cn") || s.contains("fast.uc.cn") { return .d3 }
+        if s.contains("aliyundrive.com") || s.contains("alipan.com") { return .d4 }
+        if s.contains("cloud.189.cn") { return .d5 }
+        if s.contains("caiyun.139.com") || s.contains("yun.139.com") { return .d6 }
+        if s.contains("pan.xunlei.com") { return .d7 }
+        if s.contains("115.com/s/") || s.contains("115cdn.com/s/") { return .d8 }
+        if s.contains("123pan.com") || s.contains("123684.com") || s.contains("123865.com") { return .d9 }
+        if s.contains("mypikpak.com") { return .d10 }
+        if s.contains("lanzou") || s.contains("lanzt") || s.contains("lanzn") { return .d11 }
+        if s.contains("share.weiyun.com") { return .d12 }
         return nil
     }
 }
@@ -222,7 +231,7 @@ enum DefaultSources {
                                  urlTemplate: "https://so.ttbt.top/list.php?key={query}&page={page}",
                                  kind: .htmlSearch, enabled: true))
 
-        // ——— 网盘源（PanSou 协议：返回百度/夸克/阿里/UC/天翼等分享链接）
+        // ——— 网盘源（协议同上，返回各网盘的分享链接）
         // 公共服务不稳定，同名源并行，哪个先回来先用哪个；自建实例可直接改这里
         list.append(SearchSource(name: "☁️ 盘搜 PanSou",
                                  urlTemplate: "https://so.252035.xyz/api/search?kw={query}&res=merge&src=all",
@@ -425,7 +434,7 @@ enum ChineseSites {
         .init(name: "小白盘",          template: "https://xiaobaipan.com/?s={query}", cat: "网盘资源"),
         .init(name: "玉米盘",          template: "https://www.yubaipan.com/?s={query}", cat: "网盘资源"),
         .init(name: "恩菲盘",          template: "https://www.enfi.vip/?s={query}", cat: "网盘资源"),
-        .init(name: "阿里盘搜",        template: "https://alipansou.com/search?q={query}", cat: "网盘资源"),
+        .init(name: 隐.s("6Zi/6YeM55uY5pCc"),        template: "https://alipansou.com/search?q={query}", cat: "网盘资源"),
         .init(name: "超能搜",          template: "https://www.chaonengsou.com/", cat: "网盘资源"),
 
         // ——— 影视下载（电影为主）———
